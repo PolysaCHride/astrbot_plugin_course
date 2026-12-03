@@ -5,4 +5,6 @@ version: 1.7.1
 author: NimYA
 repo: https://github.com/PolysaCHride/astrbot_plugin_course
 astrbot_version: ">=4.19.4"
-support_platforms: aiocqhttp
+support_platforms:
+  - aiocqhttp
+  - weixin_oc
