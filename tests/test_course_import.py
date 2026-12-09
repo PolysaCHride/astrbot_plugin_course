@@ -255,7 +255,25 @@ class Files(unittest.TestCase):
         with self.assertRaises(importer.ImportProblem):
             importer.validate_ics(b"not ICS")
 
+    def test_import_errors_distinguish_missing_week_from_invalid_week_and_anchor(self):
+        row = json.loads(completion())["courses"][0]
+        row.pop("date", None)
+        row.update(weekday=2, weeks=None)
+        with self.assertRaises(importer.ImportProblem) as missing:
+            importer.parse_model_result(json.dumps({"courses": [row]}), plugin.SHANGHAI_TZ)
+        self.assertIn("未能确定", str(missing.exception))
+        self.assertIn("第一周周一", missing.exception.suggestion)
 
+        row["weeks"] = [0]
+        with self.assertRaisesRegex(importer.ImportProblem, "1 到 60"):
+            importer.parse_model_result(json.dumps({"courses": [row]}), plugin.SHANGHAI_TZ)
+        row.update(weekday=8, weeks=[1])
+        with self.assertRaisesRegex(importer.ImportProblem, "星期缺失或格式无效"):
+            importer.parse_model_result(json.dumps({"courses": [row]}), plugin.SHANGHAI_TZ)
+
+        row.update(weekday=2, weeks=[1])
+        with self.assertRaisesRegex(importer.ImportProblem, "第一周周一"):
+            importer.parse_model_result(json.dumps({"courses": [row]}), plugin.SHANGHAI_TZ)
 class PluginTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -440,6 +458,62 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         doc.write_text('{"course":"Math"}', encoding="utf-8")
         await self.bot._extract_schedule(event(), ComponentFile("course.json", doc), "")
         self.assertEqual(self.context.llm_generate.await_args.kwargs["chat_provider_id"], "provider")
+
+    async def test_bind_waiter_reports_specific_failures_and_keeps_old_calendar(self):
+        old = self.store()
+        original_path = self.storage._base_dir / old.ics_file
+        original_bytes = original_path.read_bytes()
+        cases = (
+            ("missing weeks", "未能确定", "第一周周一"),
+            ("model generic", "模型识别阶段未能完成", "课表解析"),
+            ("save failure", "课表文件未能保存", "数据目录"),
+            ("bad encoding", "读取附件阶段未能完成", "重新导出"),
+        )
+        for name, reason, advice in cases:
+            with self.subTest(name=name):
+                extracted = json.loads(completion())["courses"][0]
+                if name == "missing weeks":
+                    extracted.pop("date", None)
+                    extracted.update(weekday=2, weeks=None)
+                response = json.dumps({"courses": [extracted]})
+                source = self.root / f"{name}.json"
+                if name == "bad encoding":
+                    source.write_bytes(b'{"courses":"\xff"}')
+                else:
+                    source.write_text("{}", encoding="utf-8")
+                incoming = event()
+                incoming.message_str = ""
+                incoming.get_messages = lambda: [ComponentFile("secret.json", source)]
+                incoming.get_sender_name = lambda: "同学"
+                incoming.plain_result = lambda text: text
+                incoming.send = AsyncMock()
+                incoming.stop_event = Mock()
+                controller = SimpleNamespace(
+                    future=SimpleNamespace(done=lambda: False), keep=Mock(), stop=Mock(),
+                )
+                initial = event()
+                initial.plain_result = lambda text: text
+                initial.stop_event = Mock()
+                initial.get_sender_name = lambda: "同学"
+                def fake_waiter(**kwargs):
+                    return lambda callback: (lambda *args, **kw: callback(controller, incoming))
+                with patch.object(plugin, "session_waiter", fake_waiter), \
+                     patch.object(self.context, "llm_generate", AsyncMock(
+                         side_effect=RuntimeError("SECRET_MODEL_RESPONSE") if name == "model generic" else None,
+                         return_value=SimpleNamespace(completion_text=response),
+                     )), \
+                     patch.object(self.storage, "store_calendar", side_effect=PermissionError("SECRET_PATH") if name == "save failure" else AssertionError("unexpected save")):
+                    gen = self.bot.bind(initial)
+                    self.assertIsInstance(await gen.__anext__(), str)
+                    with self.assertRaises(StopAsyncIteration):
+                        await gen.__anext__()
+                reply = incoming.send.await_args.args[0]
+                self.assertIn(reason, reply)
+                self.assertIn(advice, reply)
+                self.assertIn("原课表保留", reply)
+                self.assertNotIn("SECRET_", reply)
+                self.assertEqual(original_path.read_bytes(), original_bytes)
+                self.assertEqual(self.storage.get_binding("001").ics_file, old.ics_file)
 
     async def test_blank_vision_uses_import_provider_and_reports_its_missing_setting(self):
         from PIL import Image

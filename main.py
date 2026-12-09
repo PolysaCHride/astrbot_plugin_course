@@ -243,6 +243,14 @@ class CoursePlugin(Star):
                             f"作息表未能完成时间绑定（{exc}）。请直接重发作息表或粘贴节次时间；课表无需重发。"
                         ))
                         return
+                    except _ImportStageFailure as exc:
+                        if controller.future.done():
+                            return
+                        controller.keep(timeout=120, reset_timeout=True)
+                        await evt.send(evt.plain_result(
+                            f"作息表{exc.stage}阶段失败。处理方法：{exc.suggestion}课表无需重发。"
+                        ))
+                        return
                     except Exception as exc:
                         logger.warning(f"[course] period completion failed ({type(exc).__name__})")
                         if not controller.future.done():
@@ -276,10 +284,13 @@ class CoursePlugin(Star):
                     )
                     if controller.future.done():
                         return
-                    binding = self._storage.store_calendar(
-                        user_id=user_id, origin=origin, nickname=event.get_sender_name(), content=content,
-                        period_times_trusted=periods_trusted,
-                    )
+                    try:
+                        binding = self._storage.store_calendar(
+                            user_id=user_id, origin=origin, nickname=event.get_sender_name(), content=content,
+                            period_times_trusted=periods_trusted,
+                        )
+                    except OSError as exc:
+                        raise ImportProblem("课表文件未能保存。", "检查插件数据目录是否可写、磁盘空间或配额是否充足，然后重试。") from exc
                     if existing:
                         self._parser.clear_cache(str((self._storage._base_dir / existing.ics_file).resolve()))
                 except NeedsPeriodTimes as exc:
@@ -292,14 +303,17 @@ class CoursePlugin(Star):
                         ))
                     return
                 except ImportProblem as exc:
-                    message = str(exc)
+                    message = f"失败原因：{exc} 处理方法：{exc.suggestion or '核对附件中的课程日期/星期、节次及起止时刻是否完整清晰，然后重试；如需补充日期，可发送课表补充 第一周周一 YYYY-MM-DD。'}"
                 except _ImportStageTimeout as exc:
-                    message = str(exc)
+                    advice = _stage_advice(exc.stage)
+                    message = f"失败原因：{exc.stage}阶段处理超时（{exc.seconds} 秒）。处理方法：{advice}"
+                except _ImportStageFailure as exc:
+                    message = f"失败原因：{exc.stage}阶段未能完成。处理方法：{exc.suggestion}"
                 except TimeoutError:
-                    message = "课表处理超时，请重试。"
+                    message = "失败原因：课表处理超过等待时限。处理方法：确认模型服务可用后重新发送附件；原课表保留。"
                 except Exception as exc:
                     logger.warning(f"[course] import failed ({type(exc).__name__})")
-                    message = "读取或识别失败。请检查附件格式、插件模型配置和模型服务连通性。"
+                    message = "失败原因：读取、识别或保存课表时发生错误。处理方法：确认附件格式受支持、模型配置可用且存储空间可写后重试；原课表保留。"
                 else:
                     controller.stop()
                     tip = ("本群课前提醒已开启。" if origin in _reminder_targets(binding) and evt.get_group_id()
@@ -314,7 +328,7 @@ class CoursePlugin(Star):
 
             await waiter(event, session_filter=_OwnerSessionFilter("import"))
         except TimeoutError:
-            yield event.plain_result("绑定超时。")
+            yield event.plain_result("绑定等待超时，未替换原课表。需要继续导入时请重新发送「/绑定课表」，再发送附件。")
         finally:
             self._active_imports.discard(user_id)
             event.stop_event()
@@ -325,10 +339,10 @@ class CoursePlugin(Star):
         if isinstance(attachment, File):
             name = attachment.name or ""
             if any(char in "/\\:" or ord(char) < 32 for char in name):
-                raise ImportProblem("附件文件名无效。")
+                raise ImportProblem("附件文件名无效。", "请将课表另存为普通文件名（仅含字母、数字、下划线或连字符）后重新发送。")
             suffix = Path(name).suffix.lower()
             if suffix not in allowed:
-                raise ImportProblem("附件格式不适用于当前命令。")
+                raise ImportProblem("附件格式不适用于当前命令。", "课表导入请发送 .ics、Excel、.docx、PDF、JSON、TXT、HTML 或 PNG/JPG/WEBP 图片；作息绑定请发送 JSON/TXT 或作息表图片。")
             previous_path = getattr(attachment, "file_", None)
             path = await _run_import_stage("附件下载", attachment.get_file(), 30)
             if getattr(attachment, "file_", None) != previous_path:
@@ -1090,6 +1104,26 @@ def _is_valid_time_format(time_str: str) -> bool:
 class _ImportStageTimeout(TimeoutError):
     """A bounded import stage expired; its message contains no attachment details."""
 
+    def __init__(self, stage, seconds):
+        self.stage, self.seconds = stage, seconds
+        super().__init__(f"{stage}超时（{seconds} 秒），请重试。")
+
+
+class _ImportStageFailure(Exception):
+    def __init__(self, stage, suggestion):
+        self.stage, self.suggestion = stage, suggestion
+        super().__init__(stage)
+
+
+def _stage_advice(stage):
+    return {
+        "附件下载": "确认附件仍可访问、网络连接正常后重新发送。",
+        "读取附件": "确认文件未损坏、格式受支持；文本文件请使用 UTF-8 编码，必要时重新导出后再发送。",
+        "模型识别": "检查课表解析/视觉识别模型配置及服务连通性后重试。",
+        "生成课表": "核对附件中的课程日期、星期、周次及起止时刻标注后重试。",
+        "保存课表": "检查插件数据目录可写且磁盘空间充足后重试。",
+    }.get(stage, "核对附件内容及插件配置后重试。")
+
 
 async def _run_import_stage(name, operation, seconds):
     started = monotonic_time.monotonic()
@@ -1102,13 +1136,15 @@ async def _run_import_stage(name, operation, seconds):
     except TimeoutError as exc:
         elapsed = monotonic_time.monotonic() - started
         logger.warning(f"[course] import stage={name} elapsed={elapsed:.2f}s outcome=timeout")
-        raise _ImportStageTimeout(f"{name}超时（{seconds} 秒），请重试。") from exc
+        raise _ImportStageTimeout(name, seconds) from exc
     except Exception as exc:
         elapsed = monotonic_time.monotonic() - started
         logger.warning(
             f"[course] import stage={name} elapsed={elapsed:.2f}s outcome=error error={type(exc).__name__}"
         )
-        raise
+        if isinstance(exc, ImportProblem):
+            raise
+        raise _ImportStageFailure(name, _stage_advice(name)) from exc
     elapsed = monotonic_time.monotonic() - started
     logger.info(f"[course] import stage={name} elapsed={elapsed:.2f}s outcome=ok")
     return result
