@@ -62,7 +62,7 @@ def _schedule_render_options() -> Dict[str, object]:
     "astrbot_plugin_course",
     "NimYA",
     "绑定个人课表，查看今日/明日/本周/下周课表，并支持开课前发送课程提醒，以及每日定时发送课表。",
-    "1.5.1",
+    "1.8.0",
 )
 class CoursePlugin(Star):
     def __init__(self, context: Context, config: Optional[Mapping[str, object]] = None):
