@@ -47,6 +47,8 @@ SCHEDULE_RENDER_OPTIONS: Mapping[str, object] = MappingProxyType(
         "quality": 100,
         "full_page": True,
         "viewport_height": 1,
+        "device_scale_factor_level": "ultra",
+        "scale": "device",
     }
 )
 
