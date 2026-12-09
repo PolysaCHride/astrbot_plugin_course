@@ -1,2 +1,8 @@
 icalendar
 python-dateutil
+openpyxl
+xlrd
+python-docx
+pypdfium2>=5.15.2,<6
+Pillow
+defusedxml
