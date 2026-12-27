@@ -20,7 +20,16 @@ class ScheduleRenderContractTests(unittest.TestCase):
         self.assertIsInstance(assignment.value, ast.Call)
         self.assertEqual(getattr(assignment.value.func, "id", None), "MappingProxyType")
         values = ast.literal_eval(assignment.value.args[0])
-        self.assertEqual(values, {"quality": 100, "full_page": True, "viewport_height": 1})
+        self.assertEqual(
+            values,
+            {
+                "quality": 100,
+                "full_page": True,
+                "viewport_height": 1,
+                "device_scale_factor_level": "ultra",
+                "scale": "device",
+            },
+        )
         self.assertIn("return dict(SCHEDULE_RENDER_OPTIONS)", MAIN)
 
     def test_every_schedule_path_uses_the_isolated_helper(self):
