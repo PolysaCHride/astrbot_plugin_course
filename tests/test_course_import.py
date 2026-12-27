@@ -274,6 +274,23 @@ class Files(unittest.TestCase):
         row.update(weekday=2, weeks=[1])
         with self.assertRaisesRegex(importer.ImportProblem, "第一周周一"):
             importer.parse_model_result(json.dumps({"courses": [row]}), plugin.SHANGHAI_TZ)
+
+    def test_null_location_and_blank_anchor_are_handled_gracefully(self):
+        row = json.loads(completion())["courses"][0]
+        row["location"] = None
+        valid = importer.parse_model_result(json.dumps({"courses": [row]}), plugin.SHANGHAI_TZ)
+        meeting, = Calendar.from_ical(valid).walk("VEVENT")
+        self.assertEqual(str(meeting["location"]), "")
+
+        weekly = dict(row, weekday=2, weeks=[1])
+        weekly.pop("date", None)
+        with self.assertRaises(importer.ImportProblem) as missing_anchor:
+            importer.parse_model_result(
+                json.dumps({"first_week_monday": "", "courses": [weekly]}),
+                plugin.SHANGHAI_TZ,
+            )
+        self.assertIn("缺少第一周周一", str(missing_anchor.exception))
+        self.assertIn("课表补充 第一周周一", missing_anchor.exception.suggestion or "")
 class PluginTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -1090,6 +1107,94 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.bot._tick_reminder()
         await self.bot._tick_reminder()
         self.assertEqual([call.args[0] for call in self.context.send_message.await_args_list], [BIND, OTHER, BIND])
+
+    async def test_followup_period_table_is_not_overridden_by_previous_saved_profile(self):
+        old_profile = {1: ("08:00", "08:45"), 2: ("08:55", "09:40")}
+        self.storage.save_period_times(BIND, "001", old_profile)
+        first = json.loads(completion())["courses"][0]
+        first.update(summary="课程一", first_period=1, last_period=1, start=None, end=None)
+        second = dict(first, summary="课程二", first_period=3, last_period=3)
+        raw = json.dumps({"courses": [first, second]}, ensure_ascii=False)
+
+        course_path = self.root / "course.json"
+        course_path.write_text('{"schedule":"attached"}', encoding="utf-8")
+        full_path = self.root / "complete.json"
+        full_path.write_text(json.dumps(app_timetable_export(), ensure_ascii=False), encoding="utf-8")
+
+        send = AsyncMock()
+
+        def message(parts=()):
+            return SimpleNamespace(
+                **vars(event()), message_str="", get_messages=lambda: parts,
+                plain_result=str, send=send, get_sender_name=lambda: "同学", stop_event=Mock(),
+            )
+
+        controller = SimpleNamespace(
+            future=SimpleNamespace(done=Mock(return_value=False)), stop=Mock(), keep=Mock(),
+        )
+
+        def fake_waiter(**kwargs):
+            def decorate(callback):
+                async def run(starter, session_filter):
+                    await callback(controller, message([ComponentFile("course.json", course_path)]))
+                    await callback(controller, message([ComponentFile("complete.json", full_path)]))
+                return run
+            return decorate
+
+        self.context.llm_generate.return_value = SimpleNamespace(completion_text=raw)
+        with patch.object(plugin, "session_waiter", fake_waiter):
+            replies = [item async for item in self.bot.bind(message())]
+        self.assertTrue(replies)
+        self.assertEqual(self.storage.get_period_times(BIND, "001"), old_profile)
+        binding = self.storage.get_binding("001")
+        self.assertFalse(binding.period_times_trusted)
+        by_name = {
+            c.summary: (c.start_time.strftime("%H:%M"), c.end_time.strftime("%H:%M"))
+            for c in self.bot._events_for_binding(binding)
+        }
+        self.assertEqual(by_name["课程一"], ("08:25", "09:10"))
+        self.assertEqual(by_name["课程二"], ("10:15", "11:00"))
+
+    async def test_period_command_stage_failure_and_empty_download_path(self):
+        attachment = ComponentFile("period.json", "")
+        attachment.get_file = AsyncMock(return_value="")
+        send = AsyncMock()
+        starter = SimpleNamespace(
+            **vars(event()), message_str="", get_messages=lambda: [],
+            plain_result=str, send=send, stop_event=Mock(),
+        )
+        submitted = SimpleNamespace(
+            **vars(event()), message_str="", get_messages=lambda: [attachment],
+            plain_result=str, send=send, stop_event=Mock(),
+        )
+        controller = SimpleNamespace(
+            future=SimpleNamespace(done=Mock(return_value=False)), stop=Mock(), keep=Mock(),
+        )
+
+        def fake_waiter(**kwargs):
+            def decorate(callback):
+                async def run(_, session_filter):
+                    await callback(controller, submitted)
+                return run
+            return decorate
+
+        with patch.object(plugin, "session_waiter", fake_waiter):
+            replies = [item async for item in self.bot.set_period_times(starter)]
+        self.assertTrue(replies)
+        controller.keep.assert_any_call(timeout=300, reset_timeout=True)
+        reply = send.await_args.args[0]
+        self.assertIn("附件下载阶段失败", reply)
+        self.assertIn("处理方法：", reply)
+        self.context.llm_generate.assert_not_awaited()
+
+    async def test_initialize_handles_corrupted_bindings_cleanly(self):
+        (self.root / "bindings.json").write_text("{corrupt", encoding="utf-8")
+        await self.bot.initialize()
+        try:
+            self.assertIsNotNone(self.bot._reminder_task)
+        finally:
+            await self.bot.terminate()
+        self.assertIsNone(self.bot._reminder_task)
 
 
 if __name__ == "__main__":

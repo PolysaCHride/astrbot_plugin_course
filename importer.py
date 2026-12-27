@@ -126,8 +126,8 @@ def _spreadsheet(path, suffix):
             for index in range(book.nsheets):
                 sheet = book.sheet_by_index(index)
                 yield f"[工作表: {sheet.name}]"
-                for index in range(sheet.nrows):
-                    row = sheet.row(index)
+                for row_index in range(sheet.nrows):
+                    row = sheet.row(row_index)
                     cells += len(row)
                     if cells > MAX_CELLS:
                         raise ImportProblem("课表单元格过多，请拆分后再试。")
@@ -315,7 +315,7 @@ def parse_model_result(result: str, tz, period_times=None, week_anchor: date | N
         anchor = week_anchor
         if anchor is None and isinstance(value, dict):
             raw_anchor = value.get("first_week_monday")
-            if raw_anchor is not None:
+            if raw_anchor not in (None, ""):
                 if not isinstance(raw_anchor, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw_anchor):
                     raise ImportProblem("模型返回的第一周周一日期无效。")
                 try:
@@ -348,7 +348,8 @@ def parse_model_result(result: str, tz, period_times=None, week_anchor: date | N
     for row in rows:
         if not isinstance(row, dict):
             raise ImportProblem("模型返回的课程格式有误。")
-        summary, location = row.get("summary"), row.get("location", "")
+        summary = row.get("summary")
+        location = "" if row.get("location") is None else row.get("location")
         day, start, end = (row.get(key) for key in ("date", "start", "end"))
         first_period, last_period = row.get("first_period"), row.get("last_period")
         if first_period is not None:
@@ -380,7 +381,6 @@ def parse_model_result(result: str, tz, period_times=None, week_anchor: date | N
         row_missing_times = first_period is not None and (start in (None, "") or end in (None, ""))
         if row_missing_times:
             missing_periods.update(range(first_period, last_period + 1))
-        if row_missing_times:
             for known_time in (start, end):
                 if known_time not in (None, ""):
                     try:
@@ -392,11 +392,6 @@ def parse_model_result(result: str, tz, period_times=None, week_anchor: date | N
             continue
         if not all(isinstance(item, str) for item in (start, end)):
             raise ImportProblem("课程缺少起止时间且未识别到对应节次，无法与作息表匹配。请确认课表中能识别出节次或完整时间。")
-        summary, location = summary.strip(), location.strip()
-        if not 1 <= len(summary) <= 120 or len(location) > 200 or any(
-            ord(char) < 32 for char in summary + location
-        ):
-            raise ImportProblem("模型返回的课程名称或地点格式有误。")
         try:
             if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) or any(
                 not re.fullmatch(r"[0-9]{2}:[0-9]{2}", item) for item in (start, end)

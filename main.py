@@ -111,7 +111,11 @@ class CoursePlugin(Star):
             logger.info("[course] new reminder task created")
 
         # 注册用户的每日推送任务（在锁外执行，避免阻塞）
-        bindings = self._storage.load_bindings()
+        try:
+            bindings = self._storage.load_bindings()
+        except Exception as e:
+            logger.error(f"[course] failed to load bindings during initialize: {e}")
+            return
         for user_id, binding in bindings.items():
             if binding.enable_daily_push and binding.daily_push_time:
                 try:
@@ -208,22 +212,40 @@ class CoursePlugin(Star):
                         if controller.future.done():
                             return
                         old_periods = self._storage.get_period_times(origin, user_id)
-                        merged_periods = await _run_import_stage(
-                            "校验作息", asyncio.to_thread(parse_period_times, {**old_periods, **period_times}), 20,
-                        )
-                        content = await _run_import_stage("作息补齐", asyncio.to_thread(
-                            parse_model_result,
-                            pending_import.response,
-                            SHANGHAI_TZ,
-                            merged_periods,
-                            pending_import.week_anchor,
-                        ), 20)
+                        effective_periods = period_times
+                        try:
+                            content = await _run_import_stage("作息补齐", asyncio.to_thread(
+                                parse_model_result,
+                                pending_import.response,
+                                SHANGHAI_TZ,
+                                effective_periods,
+                                pending_import.week_anchor,
+                            ), 20)
+                        except NeedsPeriodTimes:
+                            if not old_periods:
+                                raise
+                            effective_periods = await _run_import_stage(
+                                "校验作息", asyncio.to_thread(parse_period_times, {**old_periods, **period_times}), 20,
+                            )
+                            content = await _run_import_stage("作息补齐", asyncio.to_thread(
+                                parse_model_result,
+                                pending_import.response,
+                                SHANGHAI_TZ,
+                                effective_periods,
+                                pending_import.week_anchor,
+                            ), 20)
                         if controller.future.done():
                             return
-                        binding = self._storage.store_calendar(
-                            user_id=user_id, origin=origin, nickname=event.get_sender_name(), content=content,
-                            period_times_trusted=True,
+                        periods_trusted = not old_periods or all(
+                            effective_periods.get(period) == pair for period, pair in old_periods.items()
                         )
+                        try:
+                            binding = self._storage.store_calendar(
+                                user_id=user_id, origin=origin, nickname=event.get_sender_name(), content=content,
+                                period_times_trusted=periods_trusted,
+                            )
+                        except OSError as exc:
+                            raise ImportProblem("课表文件未能保存。", "检查插件数据目录是否可写、磁盘空间或配额是否充足，然后重试。") from exc
                         if existing:
                             self._parser.clear_cache(str((self._storage._base_dir / existing.ics_file).resolve()))
                     except NeedsPeriodTimes as exc:
@@ -345,6 +367,8 @@ class CoursePlugin(Star):
                 raise ImportProblem("附件格式不适用于当前命令。", "课表导入请发送 .ics、Excel、.docx、PDF、JSON、TXT、HTML 或 PNG/JPG/WEBP 图片；作息绑定请发送 JSON/TXT 或作息表图片。")
             previous_path = getattr(attachment, "file_", None)
             path = await _run_import_stage("附件下载", attachment.get_file(), 30)
+            if not path:
+                raise _ImportStageFailure("附件下载", _stage_advice("附件下载"))
             if getattr(attachment, "file_", None) != previous_path:
                 cleanup_prefix = "fileseg_"
         else:
@@ -353,6 +377,8 @@ class CoursePlugin(Star):
             if source.startswith("base64://") and len(source) > 9 + ((MAX_BYTES + 2) // 3) * 4:
                 raise ImportProblem("图片超过 12 MiB。")
             path = await _run_import_stage("附件下载", attachment.convert_to_file_path(), 30)
+            if not path:
+                raise _ImportStageFailure("附件下载", _stage_advice("附件下载"))
             if source.startswith(("http://", "https://")):
                 cleanup_prefix = "io_temp_img_"
             elif source.startswith("base64://"):
@@ -535,13 +561,14 @@ class CoursePlugin(Star):
                     await evt.send(evt.plain_result("请一次发送一份作息文件或一张图片。"))
                     return
 
-                controller.keep(timeout=95, reset_timeout=True)
+                controller.keep(timeout=300, reset_timeout=True)
                 try:
-                    async with asyncio.timeout(90):
-                        if attachments:
-                            times = await self._extract_period_times(evt, attachments[0])
-                        else:
-                            times = await asyncio.to_thread(parse_period_times, caption)
+                    if attachments:
+                        times = await self._extract_period_times(evt, attachments[0], controller=controller)
+                    else:
+                        times = await _run_import_stage(
+                            "读取作息文本", asyncio.to_thread(parse_period_times, caption), 20,
+                        )
                     if controller.future.done():
                         return
                     self._storage.save_period_times(origin, user_id, times)
@@ -549,6 +576,8 @@ class CoursePlugin(Star):
                     message = str(exc)
                 except _ImportStageTimeout as exc:
                     message = str(exc)
+                except _ImportStageFailure as exc:
+                    message = f"作息表{exc.stage}阶段失败。处理方法：{exc.suggestion}"
                 except TimeoutError:
                     message = "读取作息或图片识别超时。"
                 except Exception as exc:
@@ -720,7 +749,6 @@ class CoursePlugin(Star):
 
     @filter.command("查看设置")
     async def view_settings(self, event: AstrMessageEvent):
-        user_id = str(event.get_sender_id())
         binding = self._owned_binding(event)
         if not binding:
             yield event.plain_result("你还没有绑定课表。请先使用 /绑定课表")
@@ -751,13 +779,11 @@ class CoursePlugin(Star):
 
     @filter.command("本周课表")
     async def week(self, event: AstrMessageEvent):
-        user_id = str(event.get_sender_id())
         binding = self._owned_binding(event)
         if not binding:
             yield event.plain_result("你还没有绑定课表。请先使用 /绑定课表")
             return
 
-        ics_path = (self._storage._base_dir / binding.ics_file).resolve()
         events = self._events_for_binding(binding)
 
         now = datetime.now(SHANGHAI_TZ)
@@ -793,13 +819,11 @@ class CoursePlugin(Star):
 
     @filter.command("下周课表")
     async def next_week(self, event: AstrMessageEvent):
-        user_id = str(event.get_sender_id())
         binding = self._owned_binding(event)
         if not binding:
             yield event.plain_result("你还没有绑定课表。请先使用 /绑定课表")
             return
 
-        ics_path = (self._storage._base_dir / binding.ics_file).resolve()
         events = self._events_for_binding(binding)
 
         now = datetime.now(SHANGHAI_TZ)
@@ -834,13 +858,11 @@ class CoursePlugin(Star):
         yield event.image_result(url)
 
     async def _send_day_schedule(self, event: AstrMessageEvent, *, day_offset: int):
-        user_id = str(event.get_sender_id())
         binding = self._owned_binding(event)
         if not binding:
             yield event.plain_result("你还没有绑定课表。请先使用 /绑定课表")
             return
 
-        ics_path = (self._storage._base_dir / binding.ics_file).resolve()
         events = self._events_for_binding(binding)
 
         now = datetime.now(SHANGHAI_TZ)
@@ -947,7 +969,6 @@ class CoursePlugin(Star):
             return
 
         try:
-            ics_path = (self._storage._base_dir / binding.ics_file).resolve()
             events = self._events_for_binding(binding)
             now = datetime.now(SHANGHAI_TZ)
             today = now.date()
@@ -994,7 +1015,6 @@ class CoursePlugin(Star):
         self._cleanup_reminded(now)
         for user_id, binding in bindings.items():
             try:
-                ics_path = (self._storage._base_dir / binding.ics_file).resolve()
                 events = self._events_for_binding(binding)
                 hits = upcoming_within_15m(
                     now=now,
@@ -1097,8 +1117,6 @@ def _reminder_start_from_key(key: str) -> Optional[datetime]:
 
 
 def _is_valid_time_format(time_str: str) -> bool:
-    import re
-
     return bool(re.match(r"^([0-1][0-9]|2[0-3]):[0-5][0-9]$", time_str))
 
 class _ImportStageTimeout(TimeoutError):
@@ -1119,9 +1137,10 @@ def _stage_advice(stage):
     return {
         "附件下载": "确认附件仍可访问、网络连接正常后重新发送。",
         "读取附件": "确认文件未损坏、格式受支持；文本文件请使用 UTF-8 编码，必要时重新导出后再发送。",
+        "读取作息附件": "确认作息文件未损坏、格式受支持；文本文件请使用 UTF-8 编码后重新发送。",
         "模型识别": "检查课表解析/视觉识别模型配置及服务连通性后重试。",
+        "作息模型识别": "检查课表解析/视觉识别模型配置及服务连通性后重试。",
         "生成课表": "核对附件中的课程日期、星期、周次及起止时刻标注后重试。",
-        "保存课表": "检查插件数据目录可写且磁盘空间充足后重试。",
     }.get(stage, "核对附件内容及插件配置后重试。")
 
 
